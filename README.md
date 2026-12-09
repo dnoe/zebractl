@@ -1,5 +1,7 @@
 # zebractl — Client Helper & WireGuard + ZFS Config Generator
 
+[![CI](https://github.com/dnoe/zebractl/actions/workflows/ci.yml/badge.svg)](https://github.com/dnoe/zebractl/actions/workflows/ci.yml)
+
 Zero-dependency Go CLI for ZpoolZebra and self-hosted WireGuard + ZFS replication targets (`zz-hold`).
 
 ZpoolZebra works completely agentlessly with stock `wg`, `syncoid`, and `curl`, and `zebractl` is an optional single binary that handles three common tasks cleanly:
