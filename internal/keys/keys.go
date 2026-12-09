@@ -9,9 +9,14 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 )
+
+// randReader defaults to crypto/rand.Reader and may be overridden in tests.
+var randReader io.Reader = rand.Reader
 
 // WireGuardKeypair holds base64-encoded X25519 keys suitable for wg(8) / wg-quick.
 type WireGuardKeypair struct {
@@ -27,7 +32,7 @@ type SSHKeypair struct {
 
 // GenerateWireGuard creates a new Curve25519 WireGuard keypair using crypto/ecdh.
 func GenerateWireGuard() (WireGuardKeypair, error) {
-	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	priv, err := ecdh.X25519().GenerateKey(randReader)
 	if err != nil {
 		return WireGuardKeypair{}, fmt.Errorf("generate X25519 key: %w", err)
 	}
@@ -39,23 +44,30 @@ func GenerateWireGuard() (WireGuardKeypair, error) {
 
 // GenerateSSHEd25519 creates a new ed25519 keypair encoded in OpenSSH v1 format.
 func GenerateSSHEd25519(comment string) (SSHKeypair, error) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	cleanComment := strings.TrimSpace(comment)
+	for i := 0; i < len(cleanComment); i++ {
+		if cleanComment[i] < 0x20 || cleanComment[i] == 0x7f {
+			return SSHKeypair{}, errors.New("SSH key comment cannot contain control characters")
+		}
+	}
+
+	pub, priv, err := ed25519.GenerateKey(randReader)
 	if err != nil {
 		return SSHKeypair{}, fmt.Errorf("generate ed25519 key: %w", err)
 	}
 	var checkBytes [4]byte
-	if _, err := rand.Read(checkBytes[:]); err != nil {
+	if _, err := io.ReadFull(randReader, checkBytes[:]); err != nil {
 		return SSHKeypair{}, fmt.Errorf("generate checkint: %w", err)
 	}
 	checkInt := binary.BigEndian.Uint32(checkBytes[:])
 
 	pubBlob := encodeSSHPublicBlob(pub)
 	pubLine := "ssh-ed25519 " + base64.StdEncoding.EncodeToString(pubBlob)
-	if strings.TrimSpace(comment) != "" {
-		pubLine += " " + strings.TrimSpace(comment)
+	if cleanComment != "" {
+		pubLine += " " + cleanComment
 	}
 
-	pemStr := encodeOpenSSHPrivateKey(pubBlob, pub, priv, comment, checkInt)
+	pemStr := encodeOpenSSHPrivateKey(pubBlob, pub, priv, cleanComment, checkInt)
 	return SSHKeypair{
 		PrivateKeyPEM: pemStr,
 		PublicKeyLine: pubLine,
@@ -76,7 +88,7 @@ func encodeOpenSSHPrivateKey(pubBlob []byte, pub ed25519.PublicKey, priv ed25519
 	writeSSHString(&privSection, []byte("ssh-ed25519"))
 	writeSSHString(&privSection, pub)
 	writeSSHString(&privSection, priv) // 64 bytes: 32-byte seed || 32-byte pubkey
-	writeSSHString(&privSection, []byte(strings.TrimSpace(comment)))
+	writeSSHString(&privSection, []byte(comment))
 
 	// Pad to cipher block size (8 bytes for "none") with 1, 2, 3, ...
 	const blockSize = 8

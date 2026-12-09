@@ -2,7 +2,10 @@ package keys
 
 import (
 	"crypto/ecdh"
+	"crypto/rand"
 	"encoding/base64"
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,27 +13,64 @@ import (
 	"testing"
 )
 
+type errAfterReader struct {
+	limit int
+	read  int
+}
+
+func (e *errAfterReader) Read(p []byte) (int, error) {
+	if e.read >= e.limit {
+		return 0, errors.New("rng exhausted")
+	}
+	rem := e.limit - e.read
+	if len(p) > rem {
+		p = p[:rem]
+	}
+	n, err := rand.Read(p)
+	e.read += n
+	return n, err
+}
+
 func TestGenerateWireGuard(t *testing.T) {
-	kp, err := GenerateWireGuard()
+	kp1, err := GenerateWireGuard()
 	if err != nil {
 		t.Fatalf("GenerateWireGuard failed: %v", err)
 	}
-	privBytes, err := base64.StdEncoding.DecodeString(kp.PrivateKey)
-	if err != nil || len(privBytes) != 32 {
-		t.Fatalf("invalid WG private key len=%d err=%v", len(privBytes), err)
+	kp2, err := GenerateWireGuard()
+	if err != nil {
+		t.Fatalf("GenerateWireGuard #2 failed: %v", err)
 	}
-	pubBytes, err := base64.StdEncoding.DecodeString(kp.PublicKey)
-	if err != nil || len(pubBytes) != 32 {
-		t.Fatalf("invalid WG public key len=%d err=%v", len(pubBytes), err)
+	priv1Bytes, err := base64.StdEncoding.DecodeString(kp1.PrivateKey)
+	if err != nil || len(priv1Bytes) != 32 {
+		t.Fatalf("invalid WG private key len=%d err=%v", len(priv1Bytes), err)
 	}
+	pub1Bytes, err := base64.StdEncoding.DecodeString(kp1.PublicKey)
+	if err != nil || len(pub1Bytes) != 32 {
+		t.Fatalf("invalid WG public key len=%d err=%v", len(pub1Bytes), err)
+	}
+	priv2Bytes, _ := base64.StdEncoding.DecodeString(kp2.PrivateKey)
+	pub2Bytes, _ := base64.StdEncoding.DecodeString(kp2.PublicKey)
 
-	reconstructed, err := ecdh.X25519().NewPrivateKey(privBytes)
+	priv1, err := ecdh.X25519().NewPrivateKey(priv1Bytes)
 	if err != nil {
 		t.Fatalf("NewPrivateKey failed: %v", err)
 	}
-	gotPub := base64.StdEncoding.EncodeToString(reconstructed.PublicKey().Bytes())
-	if gotPub != kp.PublicKey {
-		t.Fatalf("derived pubkey %q != %q", gotPub, kp.PublicKey)
+	gotPub1 := base64.StdEncoding.EncodeToString(priv1.PublicKey().Bytes())
+	if gotPub1 != kp1.PublicKey {
+		t.Fatalf("derived pubkey %q != %q", gotPub1, kp1.PublicKey)
+	}
+
+	// Verify X25519 ECDH key agreement between two generated pairs.
+	priv2, _ := ecdh.X25519().NewPrivateKey(priv2Bytes)
+	pub1, _ := ecdh.X25519().NewPublicKey(pub1Bytes)
+	pub2, _ := ecdh.X25519().NewPublicKey(pub2Bytes)
+	secA, err := priv1.ECDH(pub2)
+	if err != nil {
+		t.Fatalf("ECDH A failed: %v", err)
+	}
+	secB, err := priv2.ECDH(pub1)
+	if err != nil || string(secA) != string(secB) {
+		t.Fatalf("ECDH shared secret mismatch: err=%v", err)
 	}
 }
 
@@ -75,4 +115,31 @@ func TestGenerateSSHEd25519AndVerifyWithSSHKeygen(t *testing.T) {
 	if kpEmpty.PublicKeyLine == kp.PublicKeyLine {
 		t.Fatal("consecutive keys unexpectedly matched")
 	}
+}
+
+func TestKeygenValidationAndRNGFailures(t *testing.T) {
+	for _, badComment := range []string{"user\nssh-ed25519 AAAA", "user\x00host", "bad\x7f"} {
+		if _, err := GenerateSSHEd25519(badComment); err == nil {
+			t.Fatalf("expected control char rejection for %q", badComment)
+		}
+	}
+
+	orig := randReader
+	t.Cleanup(func() { randReader = orig })
+
+	// Immediate RNG failure triggers error in both generators.
+	randReader = &errAfterReader{limit: 0}
+	if _, err := GenerateWireGuard(); err == nil {
+		t.Fatal("expected WireGuard RNG error")
+	}
+	if _, err := GenerateSSHEd25519("ok"); err == nil {
+		t.Fatal("expected Ed25519 RNG error")
+	}
+
+	// Fail after 32-byte Ed25519 seed to exercise checkint io.ReadFull failure.
+	randReader = &errAfterReader{limit: 32}
+	if _, err := GenerateSSHEd25519("ok"); err == nil || !strings.Contains(err.Error(), "checkint") {
+		t.Fatalf("expected checkint RNG error, got %v", err)
+	}
+	_ = io.EOF
 }

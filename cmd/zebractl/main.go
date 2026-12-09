@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/dnoe/zebractl/internal/keys"
@@ -31,6 +32,15 @@ import (
 const defaultTunnelEndpoint = "http://[fd7a:eb7a::1]:8080"
 
 var version = "dev"
+
+var newHTTPClient = func(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("HTTP redirects disabled")
+		},
+	}
+}
 
 func main() {
 	os.Exit(runCLI(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
@@ -103,8 +113,12 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 	cmdArgs := fs.Args()
-	if strings.TrimSpace(slug) == "" || !isSafeSlug(slug) {
+	if !isSafeSlug(slug) {
 		_, _ = fmt.Fprintln(stderr, "zebractl run: valid --slug is required (letters, digits, '.', '_', '-')")
+		return 2
+	}
+	if timeout <= 0 {
+		_, _ = fmt.Fprintln(stderr, "zebractl run: --timeout must be positive")
 		return 2
 	}
 	if len(cmdArgs) == 0 {
@@ -113,6 +127,10 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	if dryRun {
+		if _, err := buildBeatURL(endpoint, slug, 0, 0); err != nil {
+			_, _ = fmt.Fprintf(stderr, "zebractl run: %v\n", err)
+			return 2
+		}
 		_, _ = fmt.Fprintf(stdout, "command: %s\nheartbeat: %s/beat/%s?exit=<code>&dur_ms=<ms>\n",
 			strings.Join(cmdArgs, " "), strings.TrimRight(endpoint, "/"), url.PathEscape(slug))
 		return 0
@@ -129,6 +147,13 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			exitCode = exitErr.ExitCode()
+			if exitCode < 0 {
+				if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+					exitCode = 128 + int(ws.Signal())
+				} else {
+					exitCode = 1
+				}
+			}
 		} else {
 			_, _ = fmt.Fprintf(stderr, "zebractl run: failed to start %q: %v\n", cmdArgs[0], err)
 			exitCode = 1
@@ -151,8 +176,8 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 func buildBeatURL(endpoint, slug string, exitCode int, durMs int64) (string, error) {
 	base := strings.TrimRight(strings.TrimSpace(endpoint), "/")
 	u, err := url.Parse(base)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return "", fmt.Errorf("invalid endpoint %q", endpoint)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("invalid http/https endpoint %q", endpoint)
 	}
 	u.Path = strings.TrimRight(u.Path, "/") + "/beat/" + url.PathEscape(slug)
 	q := u.Query()
@@ -171,7 +196,7 @@ func sendHeartbeat(beatURL string, timeout time.Duration) error {
 		return err
 	}
 	req.Header.Set("User-Agent", "zebractl/"+version)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := newHTTPClient(timeout).Do(req)
 	if err != nil {
 		return err
 	}
@@ -198,6 +223,10 @@ func cmdCheck(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if timeout <= 0 {
+		_, _ = fmt.Fprintln(stderr, "zebractl check: --timeout must be positive")
+		return 2
+	}
 
 	targetURL, err := buildCheckURL(endpoint)
 	if err != nil {
@@ -214,7 +243,7 @@ func cmdCheck(args []string, stdout, stderr io.Writer) int {
 	}
 	req.Header.Set("User-Agent", "zebractl/"+version)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := newHTTPClient(timeout).Do(req)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "zebractl check: request to %s failed: %v\n", targetURL, err)
 		return 1
@@ -269,8 +298,8 @@ func cmdCheck(args []string, stdout, stderr io.Writer) int {
 
 func buildCheckURL(endpoint string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(endpoint))
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return "", fmt.Errorf("invalid endpoint %q", endpoint)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("invalid http/https endpoint %q", endpoint)
 	}
 	if u.Path == "" || u.Path == "/" {
 		u.Path = "/check"
@@ -327,6 +356,7 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 
 	wgPrivPath := filepath.Join(dir, "wg.key")
 	sshPrivPath := filepath.Join(dir, "id_ed25519_zebractl")
+	wgSnippetPriv := wgKP.PrivateKey
 	if writeFiles {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			_, _ = fmt.Fprintf(stderr, "zebractl init: mkdir %s: %v\n", dir, err)
@@ -342,21 +372,14 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 			{sshPrivPath, sshKP.PrivateKeyPEM, 0o600},
 			{filepath.Join(dir, "id_ed25519_zebractl.pub"), sshKP.PublicKeyLine + "\n", 0o644},
 		}
-		if !force {
-			for _, f := range files {
-				if _, err := os.Stat(f.path); err == nil {
-					_, _ = fmt.Fprintf(stderr, "zebractl init: %s already exists (pass --force to overwrite)\n", f.path)
-					return 1
-				}
-			}
-		}
 		for _, f := range files {
-			if err := os.WriteFile(f.path, []byte(f.data), f.mode); err != nil {
-				_, _ = fmt.Fprintf(stderr, "zebractl init: write %s: %v\n", f.path, err)
+			if err := writeKeyFile(f.path, f.data, f.mode, force); err != nil {
+				_, _ = fmt.Fprintf(stderr, "zebractl init: %v\n", err)
 				return 1
 			}
 		}
-		_, _ = fmt.Fprintf(stdout, "Wrote keypair files into %s\n\n", dir)
+		wgSnippetPriv = fmt.Sprintf("<contents of %s>", wgPrivPath)
+		_, _ = fmt.Fprintf(stdout, "Wrote keypair files into %s (private keys 0600)\n\n", dir)
 	}
 
 	_, _ = fmt.Fprintf(stdout, "=== Public Keys (register these in your server/portal) ===\n")
@@ -380,7 +403,7 @@ Endpoint = %s
 AllowedIPs = fd7a:eb7a::/32
 PersistentKeepalive = 25
 
-`, wgKP.PrivateKey, tunnelV6, serverPubKey, endpoint)
+`, wgSnippetPriv, tunnelV6, serverPubKey, endpoint)
 
 	_, _ = fmt.Fprintf(stdout, "=== Replication Command (syncoid + zebractl heartbeat) ===\n")
 	_, _ = fmt.Fprintf(stdout, "zebractl run --slug nightly-zfs -- \\\n")
@@ -388,6 +411,61 @@ PersistentKeepalive = 25
 	_, _ = fmt.Fprintf(stdout, "  tank/data %s@%s:%s\n", sshUser, targetHost, dataset)
 
 	return 0
+}
+
+// writeKeyFile writes key material safely: atomic O_EXCL creation when force is
+// false, or temp-file + explicit chmod + rename when force is true so secret
+// files always land with the exact target permissions.
+func writeKeyFile(path, data string, mode os.FileMode, force bool) error {
+	if !force {
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+		if err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return fmt.Errorf("%s already exists (pass --force to overwrite)", path)
+			}
+			return fmt.Errorf("create %s: %w", path, err)
+		}
+		_, wErr := io.WriteString(f, data)
+		cErr := f.Close()
+		if wErr != nil {
+			_ = os.Remove(path)
+			return fmt.Errorf("write %s: %w", path, wErr)
+		}
+		if cErr != nil {
+			_ = os.Remove(path)
+			return fmt.Errorf("close %s: %w", path, cErr)
+		}
+		return nil
+	}
+
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".zebractl-tmp-*")
+	if err != nil {
+		return fmt.Errorf("temp file for %s: %w", path, err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod %s: %w", path, err)
+	}
+	if _, err := io.WriteString(tmp, data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close %s: %w", path, err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("rename %s: %w", path, err)
+	}
+	cleanup = false
+	return nil
 }
 
 func isSafeSlug(s string) bool {

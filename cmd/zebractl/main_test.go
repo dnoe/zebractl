@@ -2,13 +2,24 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type errReadCloser struct{}
+
+func (errReadCloser) Read([]byte) (int, error) { return 0, errors.New("read fault") }
+func (errReadCloser) Close() error             { return nil }
 
 func TestRunWrapsExitCodeAndSendsHeartbeat(t *testing.T) {
 	var gotPath, gotExit, gotDur string
@@ -73,26 +84,74 @@ func TestInitWriteKeysAndPermissions(t *testing.T) {
 			t.Fatalf("%s mode %v, want 0600", priv, info.Mode().Perm())
 		}
 	}
-	if !strings.Contains(stdout.String(), "fd7a:eb7a:42::2/128") {
-		t.Fatalf("expected tunnel IPv6 in init output:\n%s", stdout.String())
+	outStr := stdout.String()
+	if !strings.Contains(outStr, "fd7a:eb7a:42::2/128") {
+		t.Fatalf("expected tunnel IPv6 in init output:\n%s", outStr)
+	}
+	// Ensure --write does NOT echo raw WireGuard private key to stdout.
+	wgPrivRaw, _ := os.ReadFile(filepath.Join(dir, "wg.key"))
+	if strings.Contains(outStr, strings.TrimSpace(string(wgPrivRaw))) {
+		t.Fatalf("stdout leaked private key when --write was enabled:\n%s", outStr)
+	}
+	if !strings.Contains(outStr, "<contents of ") {
+		t.Fatalf("expected path placeholder in wg-quick snippet:\n%s", outStr)
 	}
 
-	// Verify second init without --force refuses to clobber keys.
-	code2 := runCLI([]string{"init", "--write", "--dir", dir}, strings.NewReader(""), &stdout, &stderr)
-	if code2 == 0 {
-		t.Fatal("expected init without --force to refuse overwriting existing keys")
+	// Second init without --force atomically refuses via O_EXCL.
+	stderr.Reset()
+	if code2 := runCLI([]string{"init", "--write", "--dir", dir}, strings.NewReader(""), &stdout, &stderr); code2 == 0 || !strings.Contains(stderr.String(), "already exists") {
+		t.Fatalf("expected already exists rejection, code=%d stderr=%s", code2, stderr.String())
 	}
 
-	// Verify --write --force overwrites keys cleanly and init without --write prints private key.
+	// Widen mode to 0644 on wg.key, then run --write --force and verify atomic replace resets it to 0600.
+	_ = os.Chmod(filepath.Join(dir, "wg.key"), 0o644)
 	stdout.Reset()
-	code3 := runCLI([]string{"init", "--write", "--force", "--dir", dir, "--comment", "nas2"}, strings.NewReader(""), &stdout, &stderr)
-	if code3 != 0 {
+	stderr.Reset()
+	if code3 := runCLI([]string{"init", "--write", "--force", "--dir", dir, "--comment", "nas2"}, strings.NewReader(""), &stdout, &stderr); code3 != 0 {
 		t.Fatalf("init --force failed %d: %s", code3, stderr.String())
 	}
+	infoAfter, _ := os.Stat(filepath.Join(dir, "wg.key"))
+	if infoAfter.Mode().Perm() != 0o600 {
+		t.Fatalf("--force did not restore 0600 permissions, got %v", infoAfter.Mode().Perm())
+	}
+
+	// Init without --write prints PrivateKey inline so operator can copy it.
 	stdout.Reset()
-	code4 := runCLI([]string{"init", "--tunnel-v6", "fd7a:eb7a:77::2/128"}, strings.NewReader(""), &stdout, &stderr)
-	if code4 != 0 || !strings.Contains(stdout.String(), "WireGuard PrivateKey") {
+	if code4 := runCLI([]string{"init", "--tunnel-v6", "fd7a:eb7a:77::2/128"}, strings.NewReader(""), &stdout, &stderr); code4 != 0 || !strings.Contains(stdout.String(), "WireGuard PrivateKey") {
 		t.Fatalf("expected stdout private key prompt without --write, code=%d out=%s", code4, stdout.String())
+	}
+
+	// Init error branches: bad flag, bad SSH comment, mkdir blocked by regular file, read-only dir on writeKeyFile
+	if c := runCLI([]string{"init", "--bad-flag"}, strings.NewReader(""), &stdout, &stderr); c != 2 {
+		t.Fatalf("init bad flag=%d, want 2", c)
+	}
+	if c := runCLI([]string{"init", "--comment", "bad\nline"}, strings.NewReader(""), &stdout, &stderr); c != 1 {
+		t.Fatalf("init bad comment=%d, want 1", c)
+	}
+	fileAsDir := filepath.Join(t.TempDir(), "not-a-dir")
+	_ = os.WriteFile(fileAsDir, []byte("x"), 0o600)
+	if c := runCLI([]string{"init", "--write", "--dir", fileAsDir}, strings.NewReader(""), &stdout, &stderr); c != 1 {
+		t.Fatalf("init fileAsDir=%d, want 1", c)
+	}
+	if os.Geteuid() != 0 {
+		roDir := t.TempDir()
+		_ = os.Chmod(roDir, 0o500)
+		defer os.Chmod(roDir, 0o700)
+		if c := runCLI([]string{"init", "--write", "--dir", roDir}, strings.NewReader(""), &stdout, &stderr); c != 1 {
+			t.Fatalf("init roDir=%d, want 1", c)
+		}
+		if err := writeKeyFile(filepath.Join(roDir, "f"), "d", 0o600, true); err == nil {
+			t.Fatal("expected force write failure in read-only dir")
+		}
+	}
+	// Missing parent directory with !force triggers open error; existing directory under --force triggers rename failure + cleanup.
+	if err := writeKeyFile(filepath.Join(t.TempDir(), "missing-subdir", "k"), "d", 0o600, false); err == nil {
+		t.Fatal("expected missing parent dir error")
+	}
+	dirTarget := filepath.Join(t.TempDir(), "existing-dir")
+	_ = os.MkdirAll(filepath.Join(dirTarget, "nested"), 0o700)
+	if err := writeKeyFile(dirTarget, "d", 0o600, true); err == nil {
+		t.Fatal("expected rename over existing non-empty dir error")
 	}
 }
 
@@ -127,34 +186,35 @@ func TestRunCLIEdgeCasesAndErrors(t *testing.T) {
 func TestCmdRunEdgeCases(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 
-	// Invalid slug, >64-char slug, missing cmd, bad flag
 	for _, args := range [][]string{
 		{"run", "--slug", "bad/slug", "--", "echo", "hi"},
 		{"run", "--slug", strings.Repeat("a", 65), "--", "echo", "hi"},
+		{"run", "--slug", "ok", "--timeout", "0s", "--", "echo", "hi"},
+		{"run", "--slug", "nightly", "--dry-run", "--endpoint", "file:///etc/passwd", "--", "echo"},
 		{"run", "--slug", "ok"},
 		{"run", "--bad-flag"},
 	} {
 		if code := runCLI(args, strings.NewReader(""), &stdout, &stderr); code != 2 {
-			t.Fatalf("args %v: got %d, want 2", args, code)
+			t.Fatalf("args %v: got %d, want 2 (stderr=%s)", args, code, stderr.String())
 		}
 	}
 
-	// --dry-run
 	stdout.Reset()
 	if code := runCLI([]string{"run", "--slug", "nightly", "--dry-run", "--", "echo", "hello"}, strings.NewReader(""), &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "/beat/nightly") {
 		t.Fatalf("dry-run failed: code=%d out=%s", code, stdout.String())
 	}
 
-	// --no-heartbeat and nonexistent command
 	if code := runCLI([]string{"run", "--slug", "ok", "--no-heartbeat", "--", "sh", "-c", "exit 3"}, strings.NewReader(""), &stdout, &stderr); code != 3 {
 		t.Fatalf("no-heartbeat exit code=%d, want 3", code)
+	}
+	if code := runCLI([]string{"run", "--slug", "ok", "--no-heartbeat", "--", "sh", "-c", "kill -9 $$"}, strings.NewReader(""), &stdout, &stderr); code != 137 {
+		t.Fatalf("killed child expected exit 137 (128+SIGKILL), got %d", code)
 	}
 	stderr.Reset()
 	if code := runCLI([]string{"run", "--slug", "ok", "--no-heartbeat", "--", "/nonexistent-zebractl-cmd"}, strings.NewReader(""), &stdout, &stderr); code != 1 {
 		t.Fatalf("nonexistent cmd exit code=%d, want 1", code)
 	}
 
-	// HTTP 500 heartbeat warning preserves wrapped exit code
 	srv500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
@@ -164,21 +224,36 @@ func TestCmdRunEdgeCases(t *testing.T) {
 		t.Fatalf("expected exit 4 and HTTP 500 warning, got code=%d stderr=%s", code, stderr.String())
 	}
 
-	// Invalid endpoint still preserves wrapped exit code
+	// Non-http endpoint & redirect rejection both warn without clobbering exit code
 	stderr.Reset()
-	if code := runCLI([]string{"run", "--slug", "job1", "--endpoint", "not-a-url", "--", "true"}, strings.NewReader(""), &stdout, &stderr); code != 0 || !strings.Contains(stderr.String(), "invalid endpoint") {
-		t.Fatalf("expected exit 0 with invalid endpoint warning, got code=%d stderr=%s", code, stderr.String())
+	if code := runCLI([]string{"run", "--slug", "job1", "--endpoint", "ftp://example.com", "--", "true"}, strings.NewReader(""), &stdout, &stderr); code != 0 || !strings.Contains(stderr.String(), "invalid http/https endpoint") {
+		t.Fatalf("expected exit 0 with ftp endpoint warning, got code=%d stderr=%s", code, stderr.String())
+	}
+
+	srvRedir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://example.invalid/", http.StatusFound)
+	}))
+	defer srvRedir.Close()
+	stderr.Reset()
+	if code := runCLI([]string{"run", "--slug", "job1", "--endpoint", srvRedir.URL, "--", "true"}, strings.NewReader(""), &stdout, &stderr); code != 0 || !strings.Contains(stderr.String(), "redirects disabled") {
+		t.Fatalf("expected disabled redirect warning, got code=%d stderr=%s", code, stderr.String())
+	}
+	if err := sendHeartbeat("://bad-url", time.Second); err == nil {
+		t.Fatal("expected sendHeartbeat request build error")
 	}
 }
 
 func TestCmdCheckEdgeCases(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 
-	if code := runCLI([]string{"check", "--bad-flag"}, strings.NewReader(""), &stdout, &stderr); code != 2 {
-		t.Fatalf("bad flag: got %d, want 2", code)
-	}
-	if code := runCLI([]string{"check", "--endpoint", "not-a-url"}, strings.NewReader(""), &stdout, &stderr); code != 2 {
-		t.Fatalf("invalid url: got %d, want 2", code)
+	for _, args := range [][]string{
+		{"check", "--bad-flag"},
+		{"check", "--timeout", "-1s"},
+		{"check", "--endpoint", "file:///etc/passwd"},
+	} {
+		if code := runCLI(args, strings.NewReader(""), &stdout, &stderr); code != 2 {
+			t.Fatalf("args %v: got %d, want 2", args, code)
+		}
 	}
 
 	srvJSON := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -189,6 +264,12 @@ func TestCmdCheckEdgeCases(t *testing.T) {
 	stdout.Reset()
 	if code := runCLI([]string{"check", "--endpoint", srvJSON.URL + "/check", "--json"}, strings.NewReader(""), &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), `"extra_field":"hello"`) {
 		t.Fatalf("json mode failed: code=%d out=%s", code, stdout.String())
+	}
+
+	// Formatted non-json check prints both preferred and extra keys
+	stdout.Reset()
+	if code := runCLI([]string{"check", "--endpoint", srvJSON.URL + "/check"}, strings.NewReader(""), &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "extra_field:") {
+		t.Fatalf("formatted mode failed: code=%d out=%s", code, stdout.String())
 	}
 
 	srvPlain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -204,13 +285,26 @@ func TestCmdCheckEdgeCases(t *testing.T) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = w.Write([]byte("busy"))
 	}))
-	defer srv500.Close()
 	if code := runCLI([]string{"check", "--endpoint", srv500.URL}, strings.NewReader(""), &stdout, &stderr); code != 1 {
 		t.Fatalf("503 failed: got %d, want 1", code)
 	}
-
-	srv500.Close() // closed port exercises connection error
+	srv500.Close()
 	if code := runCLI([]string{"check", "--endpoint", srv500.URL}, strings.NewReader(""), &stdout, &stderr); code != 1 {
 		t.Fatalf("closed server: got %d, want 1", code)
+	}
+
+	// Body read error via injected HTTP client
+	origClient := newHTTPClient
+	t.Cleanup(func() { newHTTPClient = origClient })
+	newHTTPClient = func(timeout time.Duration) *http.Client {
+		return &http.Client{
+			Timeout: timeout,
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: errReadCloser{}}, nil
+			}),
+		}
+	}
+	if code := runCLI([]string{"check", "--endpoint", "http://example.invalid/check"}, strings.NewReader(""), &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "read response failed") {
+		t.Fatalf("expected body read failure, code=%d stderr=%s", code, stderr.String())
 	}
 }
