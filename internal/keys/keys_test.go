@@ -63,4 +63,16 @@ func TestGenerateSSHEd25519AndVerifyWithSSHKeygen(t *testing.T) {
 	if gotPub != kp.PublicKeyLine {
 		t.Fatalf("ssh-keygen -y output %q != %q", gotPub, kp.PublicKeyLine)
 	}
+
+	// Empty comment yields two space-separated fields and distinct keys across invocations.
+	kpEmpty, err := GenerateSSHEd25519("")
+	if err != nil {
+		t.Fatalf("GenerateSSHEd25519 empty comment: %v", err)
+	}
+	if fields := strings.Fields(kpEmpty.PublicKeyLine); len(fields) != 2 {
+		t.Fatalf("expected 2 fields with empty comment, got %q", kpEmpty.PublicKeyLine)
+	}
+	if kpEmpty.PublicKeyLine == kp.PublicKeyLine {
+		t.Fatal("consecutive keys unexpectedly matched")
+	}
 }
