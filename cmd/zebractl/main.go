@@ -1,0 +1,405 @@
+// Command zebractl is an optional single-binary helper for ZpoolZebra and
+// self-hosted WireGuard + ZFS replication setups.
+//
+// Subcommands:
+//
+//	zebractl run --slug nightly-pg -- pg_dump ...
+//	zebractl check [--endpoint http://[fd7a:eb7a::1]:8080/check]
+//	zebractl init [--write] [--tunnel-v6 fd7a:eb7a:1001::2/128]
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/dnoe/zebractl/internal/keys"
+)
+
+const defaultTunnelEndpoint = "http://[fd7a:eb7a::1]:8080"
+
+var version = "dev"
+
+func main() {
+	os.Exit(runCLI(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+}
+
+func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		printUsage(stderr)
+		return 2
+	}
+
+	switch args[0] {
+	case "run":
+		return cmdRun(args[1:], stdin, stdout, stderr)
+	case "check":
+		return cmdCheck(args[1:], stdout, stderr)
+	case "init":
+		return cmdInit(args[1:], stdout, stderr)
+	case "version", "--version", "-v":
+		_, _ = fmt.Fprintf(stdout, "zebractl %s\n", version)
+		return 0
+	case "help", "-h", "--help":
+		printUsage(stdout)
+		return 0
+	default:
+		_, _ = fmt.Fprintf(stderr, "zebractl: unknown subcommand %q\n\n", args[0])
+		printUsage(stderr)
+		return 2
+	}
+}
+
+func printUsage(w io.Writer) {
+	_, _ = fmt.Fprintln(w, `zebractl - client helper for ZpoolZebra & WireGuard ZFS replication
+
+Usage:
+  zebractl run --slug <job> [flags] -- <command> [args...]
+  zebractl check [--endpoint URL] [--json]
+  zebractl init [--write] [--dir PATH] [--tunnel-v6 CIDR] [flags]
+  zebractl version
+
+Environment:
+  ZEBRA_ENDPOINT   Default supervisor/check URL (defaults to http://[fd7a:eb7a::1]:8080)`)
+}
+
+func envOrDefault(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var (
+		slug        string
+		endpoint    string
+		timeout     time.Duration
+		dryRun      bool
+		noHeartbeat bool
+	)
+	fs.StringVar(&slug, "slug", "", "Required job slug reported to /beat/<slug>")
+	fs.StringVar(&endpoint, "endpoint", envOrDefault("ZEBRA_ENDPOINT", defaultTunnelEndpoint), "Base URL of the tunnel heartbeat listener")
+	fs.DurationVar(&timeout, "timeout", 10*time.Second, "HTTP timeout for the heartbeat ping")
+	fs.BoolVar(&dryRun, "dry-run", false, "Print the wrapped command and heartbeat URL without executing")
+	fs.BoolVar(&noHeartbeat, "no-heartbeat", false, "Execute the wrapped command without sending a heartbeat")
+
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	cmdArgs := fs.Args()
+	if strings.TrimSpace(slug) == "" || !isSafeSlug(slug) {
+		_, _ = fmt.Fprintln(stderr, "zebractl run: valid --slug is required (letters, digits, '.', '_', '-')")
+		return 2
+	}
+	if len(cmdArgs) == 0 {
+		_, _ = fmt.Fprintln(stderr, "zebractl run: missing command after '--'")
+		return 2
+	}
+
+	if dryRun {
+		_, _ = fmt.Fprintf(stdout, "command: %s\nheartbeat: %s/beat/%s?exit=<code>&dur_ms=<ms>\n",
+			strings.Join(cmdArgs, " "), strings.TrimRight(endpoint, "/"), url.PathEscape(slug))
+		return 0
+	}
+
+	start := time.Now()
+	cmd := exec.Command(cmdArgs[0], cmdArgs[1:]...)
+	cmd.Stdin = stdin
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+
+	exitCode := 0
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		} else {
+			_, _ = fmt.Fprintf(stderr, "zebractl run: failed to start %q: %v\n", cmdArgs[0], err)
+			exitCode = 1
+		}
+	}
+	durMs := time.Since(start).Milliseconds()
+
+	if !noHeartbeat {
+		beatURL, err := buildBeatURL(endpoint, slug, exitCode, durMs)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "zebractl run: invalid endpoint URL: %v\n", err)
+		} else if err := sendHeartbeat(beatURL, timeout); err != nil {
+			// Warn to stderr so cron logs record connectivity issues without masking command exit code.
+			_, _ = fmt.Fprintf(stderr, "zebractl run: heartbeat warning (%s): %v\n", beatURL, err)
+		}
+	}
+	return exitCode
+}
+
+func buildBeatURL(endpoint, slug string, exitCode int, durMs int64) (string, error) {
+	base := strings.TrimRight(strings.TrimSpace(endpoint), "/")
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "", fmt.Errorf("invalid endpoint %q", endpoint)
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + "/beat/" + url.PathEscape(slug)
+	q := u.Query()
+	q.Set("exit", strconv.Itoa(exitCode))
+	q.Set("dur_ms", strconv.FormatInt(durMs, 10))
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+func sendHeartbeat(beatURL string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, beatURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "zebractl/"+version)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func cmdCheck(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("check", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var (
+		endpoint string
+		timeout  time.Duration
+		asJSON   bool
+	)
+	fs.StringVar(&endpoint, "endpoint", envOrDefault("ZEBRA_ENDPOINT", defaultTunnelEndpoint), "Diagnostic endpoint or base URL")
+	fs.DurationVar(&timeout, "timeout", 5*time.Second, "HTTP request timeout")
+	fs.BoolVar(&asJSON, "json", false, "Print raw JSON response")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	targetURL, err := buildCheckURL(endpoint)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "zebractl check: %v\n", err)
+		return 2
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "zebractl check: %v\n", err)
+		return 1
+	}
+	req.Header.Set("User-Agent", "zebractl/"+version)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "zebractl check: request to %s failed: %v\n", targetURL, err)
+		return 1
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "zebractl check: read response failed: %v\n", err)
+		return 1
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = fmt.Fprintf(stderr, "zebractl check: %s returned HTTP %d: %s\n", targetURL, resp.StatusCode, strings.TrimSpace(string(body)))
+		return 1
+	}
+
+	if asJSON {
+		_, _ = fmt.Fprintln(stdout, strings.TrimSpace(string(body)))
+		return 0
+	}
+
+	var parsed map[string]any
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		_, _ = fmt.Fprintln(stdout, strings.TrimSpace(string(body)))
+		return 0
+	}
+
+	_, _ = fmt.Fprintf(stdout, "Endpoint: %s\n", targetURL)
+	preferred := []string{
+		"ok", "tenant", "remote_ip", "wan_ip", "client_ip",
+		"asn", "asn_org", "org", "cgnat_port", "remote_port",
+		"tunnel_v6", "handshake_age_sec", "last_handshake",
+	}
+	printed := make(map[string]bool)
+	for _, k := range preferred {
+		if v, exists := parsed[k]; exists {
+			_, _ = fmt.Fprintf(stdout, "  %-18s %v\n", k+":", v)
+			printed[k] = true
+		}
+	}
+	var rest []string
+	for k := range parsed {
+		if !printed[k] {
+			rest = append(rest, k)
+		}
+	}
+	sort.Strings(rest)
+	for _, k := range rest {
+		_, _ = fmt.Fprintf(stdout, "  %-18s %v\n", k+":", parsed[k])
+	}
+	return 0
+}
+
+func buildCheckURL(endpoint string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(endpoint))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "", fmt.Errorf("invalid endpoint %q", endpoint)
+	}
+	if u.Path == "" || u.Path == "/" {
+		u.Path = "/check"
+	}
+	return u.String(), nil
+}
+
+func cmdInit(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	defaultDir := "~/.config/zebractl"
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		defaultDir = filepath.Join(home, ".config", "zebractl")
+	}
+
+	var (
+		dir          string
+		writeFiles   bool
+		force        bool
+		tunnelV6     string
+		serverPubKey string
+		endpoint     string
+		targetHost   string
+		dataset      string
+		sshUser      string
+		comment      string
+	)
+	fs.StringVar(&dir, "dir", defaultDir, "Directory where keys are written when --write is set")
+	fs.BoolVar(&writeFiles, "write", false, "Write generated WireGuard and SSH keys to --dir (mode 0600)")
+	fs.BoolVar(&force, "force", false, "Overwrite existing key files when --write is set")
+	fs.StringVar(&tunnelV6, "tunnel-v6", "fd7a:eb7a:0000::2/128", "Assigned WireGuard IPv6 /128 address")
+	fs.StringVar(&serverPubKey, "server-pubkey", "<SERVER_WG_PUBLIC_KEY>", "Server WireGuard public key")
+	fs.StringVar(&endpoint, "endpoint", "ingest.zpoolzebra.net:51820", "Server WireGuard UDP endpoint")
+	fs.StringVar(&targetHost, "target-host", "[fd7a:eb7a::1]", "Remote SSH host inside the WireGuard tunnel")
+	fs.StringVar(&dataset, "dataset", "tank/backups/your-slug/host", "Remote ZFS target dataset path")
+	fs.StringVar(&sshUser, "ssh-user", "zz-backup", "Remote SSH replication username")
+	fs.StringVar(&comment, "comment", "zebractl", "SSH public key comment")
+
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	wgKP, err := keys.GenerateWireGuard()
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "zebractl init: %v\n", err)
+		return 1
+	}
+	sshKP, err := keys.GenerateSSHEd25519(comment)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "zebractl init: %v\n", err)
+		return 1
+	}
+
+	wgPrivPath := filepath.Join(dir, "wg.key")
+	sshPrivPath := filepath.Join(dir, "id_ed25519_zebractl")
+	if writeFiles {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			_, _ = fmt.Fprintf(stderr, "zebractl init: mkdir %s: %v\n", dir, err)
+			return 1
+		}
+		files := []struct {
+			path string
+			data string
+			mode os.FileMode
+		}{
+			{wgPrivPath, wgKP.PrivateKey + "\n", 0o600},
+			{filepath.Join(dir, "wg.pub"), wgKP.PublicKey + "\n", 0o644},
+			{sshPrivPath, sshKP.PrivateKeyPEM, 0o600},
+			{filepath.Join(dir, "id_ed25519_zebractl.pub"), sshKP.PublicKeyLine + "\n", 0o644},
+		}
+		if !force {
+			for _, f := range files {
+				if _, err := os.Stat(f.path); err == nil {
+					_, _ = fmt.Fprintf(stderr, "zebractl init: %s already exists (pass --force to overwrite)\n", f.path)
+					return 1
+				}
+			}
+		}
+		for _, f := range files {
+			if err := os.WriteFile(f.path, []byte(f.data), f.mode); err != nil {
+				_, _ = fmt.Fprintf(stderr, "zebractl init: write %s: %v\n", f.path, err)
+				return 1
+			}
+		}
+		_, _ = fmt.Fprintf(stdout, "Wrote keypair files into %s\n\n", dir)
+	}
+
+	_, _ = fmt.Fprintf(stdout, "=== Public Keys (register these in your server/portal) ===\n")
+	_, _ = fmt.Fprintf(stdout, "WireGuard PublicKey: %s\n", wgKP.PublicKey)
+	_, _ = fmt.Fprintf(stdout, "SSH Ed25519 PubKey:  %s\n\n", sshKP.PublicKeyLine)
+
+	if !writeFiles {
+		_, _ = fmt.Fprintf(stdout, "WireGuard PrivateKey (keep secret!): %s\n", wgKP.PrivateKey)
+		_, _ = fmt.Fprintf(stdout, "(Tip: pass --write to save keys to %s with 0600 permissions)\n\n", dir)
+	}
+
+	_, _ = fmt.Fprintf(stdout, "=== /etc/wireguard/zpoolzebra.conf (wg-quick / Linux) ===\n")
+	_, _ = fmt.Fprintf(stdout, `[Interface]
+PrivateKey = %s
+Address = %s
+MTU = 1420
+
+[Peer]
+PublicKey = %s
+Endpoint = %s
+AllowedIPs = fd7a:eb7a::/32
+PersistentKeepalive = 25
+
+`, wgKP.PrivateKey, tunnelV6, serverPubKey, endpoint)
+
+	_, _ = fmt.Fprintf(stdout, "=== Replication Command (syncoid + zebractl heartbeat) ===\n")
+	_, _ = fmt.Fprintf(stdout, "zebractl run --slug nightly-zfs -- \\\n")
+	_, _ = fmt.Fprintf(stdout, "  syncoid --sshkey=%s --no-sync-snap --sendoptions=\"w\" \\\n", sshPrivPath)
+	_, _ = fmt.Fprintf(stdout, "  tank/data %s@%s:%s\n", sshUser, targetHost, dataset)
+
+	return 0
+}
+
+func isSafeSlug(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
