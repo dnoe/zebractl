@@ -4,6 +4,8 @@
 
 Zero-dependency Go CLI for ZpoolZebra and self-hosted WireGuard + ZFS replication targets (`zz-hold`).
 
+**[zpoolzebra.net](https://zpoolzebra.net)** · **[Setup Docs](https://zpoolzebra.net/docs)** · **[LLMs.txt](https://zpoolzebra.net/llms.txt)**
+
 ZpoolZebra works completely agentlessly with stock `wg`, `syncoid`, and `curl`, and `zebractl` is an optional single binary that handles three common tasks cleanly:
 
 1. **`zebractl run --slug nightly-pg -- pg_dump ...`**
@@ -36,10 +38,12 @@ zebractl run --slug nightly-nas -- syncoid --sendoptions="w" tank/data zz-backup
 
 ## Platform Recipes (`docs/`)
 
-- [Linux `syncoid` + systemd timer](docs/linux-syncoid.md)
-- [TrueNAS SCALE Replication Tasks](docs/truenas-scale.md)
-- [UniFi OS WireGuard Client Routing](docs/unifi-os.md)
-- [OPNsense WireGuard `/128` Setup](docs/opnsense.md)
+- [TrueNAS SCALE Offsite Replication](https://zpoolzebra.net/docs/truenas-scale-offsite-replication) ([local recipe](docs/truenas-scale.md))
+- [Linux `syncoid` + systemd Timer & Heartbeats](https://zpoolzebra.net/docs/linux-syncoid-systemd-heartbeats) ([local recipe](docs/linux-syncoid.md))
+- [Ransomware-Immutable ZFS Backups (`zfs hold`)](https://zpoolzebra.net/docs/ransomware-immutable-zfs-backups)
+- [Dual-WAN & Starlink CG-NAT WireGuard Failover](https://zpoolzebra.net/docs/dual-wan-starlink-cgnat-failover)
+- [UniFi OS & OPNsense WireGuard ULA Routing](https://zpoolzebra.net/docs/unifi-opnsense-wireguard-ula) ([UniFi](docs/unifi-os.md) · [OPNsense](docs/opnsense.md))
+- [Complete Documentation Index](https://zpoolzebra.net/docs) · [LLMs.txt](https://zpoolzebra.net/llms.txt)
 
 ## Companion Open-Source Toolkit
 
