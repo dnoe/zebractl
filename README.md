@@ -18,6 +18,8 @@ ZpoolZebra works completely agentlessly with stock `wg`, `syncoid`, and `curl`, 
 ## Installation
 
 ```bash
+brew install dnoe/tap/zebractl
+# or
 go install github.com/dnoe/zebractl/cmd/zebractl@latest
 ```
 
@@ -45,9 +47,15 @@ zebractl run --slug nightly-nas -- syncoid --sendoptions="w" tank/data zz-backup
 - [UniFi OS & OPNsense WireGuard ULA Routing](https://zpoolzebra.net/docs/unifi-opnsense-wireguard-ula) ([UniFi](docs/unifi-os.md) · [OPNsense](docs/opnsense.md))
 - [Complete Documentation Index](https://zpoolzebra.net/docs) · [LLMs.txt](https://zpoolzebra.net/llms.txt)
 
-## Companion Open-Source Toolkit
+## Companion Open-Source Toolkit & Managed Vault (`zpoolzebra.net`)
 
-Looking to self-host the remote backup receiver with root-isolated ZFS `hold` locks? See [`github.com/dnoe/zz-hold`](https://github.com/dnoe/zz-hold) — or use the managed offsite pool & 2-region alerting service at **[ZpoolZebra](https://zpoolzebra.net)**.
+- [ZpoolZebra vs. rsync.net, BorgBase & Wasabi](https://zpoolzebra.net/docs/zpoolzebra-vs-rsync-net-borgbase-wasabi)
+
+| Deployment Model | Self-Hosted (`zebractl` + [`dnoe/zz-hold`](https://github.com/dnoe/zz-hold), `$0`) | Managed [ZpoolZebra](https://zpoolzebra.net) |
+| --- | --- | --- |
+| Best for | Teams with an existing secondary offsite ZFS server | Zero-maintenance offsite ZFS vaults & 15s dual-WAN WireGuard dead-man witnesses |
+| Trust Boundary & Alerts | You host and monitor the remote ZFS pool & alerts | Managed GCP OpenZFS state vaults (`14d`/`30d` root `zfs hold`), `/128` ULA WireGuard tunnels & BGP ASN failover alerts |
+| Pricing | `$0` (MIT open source) | `$7/mo` (`$70/yr`) Witness (14-day free trial); `$19/mo` (`$190/yr`) Herd 100G; `$39/mo` (`$390/yr`) Vault 250G (14-day money-back guarantee) |
 
 ## License
 
