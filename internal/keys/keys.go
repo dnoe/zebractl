@@ -45,9 +45,12 @@ func GenerateWireGuard() (WireGuardKeypair, error) {
 // GenerateSSHEd25519 creates a new ed25519 keypair encoded in OpenSSH v1 format.
 func GenerateSSHEd25519(comment string) (SSHKeypair, error) {
 	cleanComment := strings.TrimSpace(comment)
+	if len(cleanComment) > 128 {
+		return SSHKeypair{}, errors.New("SSH key comment must be at most 128 characters")
+	}
 	for i := 0; i < len(cleanComment); i++ {
-		if cleanComment[i] < 0x20 || cleanComment[i] == 0x7f {
-			return SSHKeypair{}, errors.New("SSH key comment cannot contain control characters")
+		if cleanComment[i] < 0x20 || cleanComment[i] > 0x7e {
+			return SSHKeypair{}, errors.New("SSH key comment must contain only printable ASCII characters")
 		}
 	}
 

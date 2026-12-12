@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -143,29 +144,65 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	cmd.Stderr = stderr
 
 	exitCode := 0
-	if err := cmd.Run(); err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			exitCode = exitErr.ExitCode()
-			if exitCode < 0 {
-				if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-					exitCode = 128 + int(ws.Signal())
-				} else {
-					exitCode = 1
+	var receivedSig syscall.Signal
+	if err := cmd.Start(); err != nil {
+		_, _ = fmt.Fprintf(stderr, "zebractl run: failed to start %q: %v\n", cmdArgs[0], err)
+		exitCode = 1
+	} else {
+		sigCh := make(chan os.Signal, 4)
+		signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+		doneCh := make(chan error, 1)
+		go func() {
+			doneCh <- cmd.Wait()
+		}()
+
+		var waitErr error
+		waiting := true
+		for waiting {
+			select {
+			case waitErr = <-doneCh:
+				waiting = false
+			case sig := <-sigCh:
+				if s, ok := sig.(syscall.Signal); ok && receivedSig == 0 {
+					receivedSig = s
+				}
+				if cmd.Process != nil {
+					_ = cmd.Process.Signal(sig)
 				}
 			}
-		} else {
-			_, _ = fmt.Fprintf(stderr, "zebractl run: failed to start %q: %v\n", cmdArgs[0], err)
-			exitCode = 1
+		}
+		signal.Stop(sigCh)
+
+		if waitErr != nil {
+			var exitErr *exec.ExitError
+			if errors.As(waitErr, &exitErr) {
+				exitCode = exitErr.ExitCode()
+				if exitCode < 0 {
+					if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+						exitCode = 128 + int(ws.Signal())
+					} else if receivedSig != 0 {
+						exitCode = 128 + int(receivedSig)
+					} else {
+						exitCode = 1
+					}
+				}
+			} else {
+				_, _ = fmt.Fprintf(stderr, "zebractl run: wait %q: %v\n", cmdArgs[0], waitErr)
+				exitCode = 1
+			}
 		}
 	}
 	durMs := time.Since(start).Milliseconds()
 
 	if !noHeartbeat {
+		hbTimeout := timeout
+		if receivedSig != 0 {
+			hbTimeout = min(timeout, 3*time.Second)
+		}
 		beatURL, err := buildBeatURL(endpoint, slug, exitCode, durMs)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "zebractl run: invalid endpoint URL: %v\n", err)
-		} else if err := sendHeartbeat(beatURL, timeout); err != nil {
+		} else if err := sendHeartbeat(beatURL, hbTimeout); err != nil {
 			// Warn to stderr so cron logs record connectivity issues without masking command exit code.
 			_, _ = fmt.Fprintf(stderr, "zebractl run: heartbeat warning (%s): %v\n", beatURL, err)
 		}
@@ -336,7 +373,7 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&endpoint, "endpoint", "ingest.zpoolzebra.net:51820", "Server WireGuard UDP endpoint")
 	fs.StringVar(&targetHost, "target-host", "[fd7a:eb7a::1]", "Remote SSH host inside the WireGuard tunnel")
 	fs.StringVar(&dataset, "dataset", "tank/backups/your-slug/host", "Remote ZFS target dataset path")
-	fs.StringVar(&sshUser, "ssh-user", "zz-backup", "Remote SSH replication username")
+	fs.StringVar(&sshUser, "ssh-user", "zzsink", "Remote SSH replication username")
 	fs.StringVar(&comment, "comment", "zebractl", "SSH public key comment")
 
 	if err := fs.Parse(args); err != nil {
@@ -407,7 +444,7 @@ PersistentKeepalive = 25
 
 	_, _ = fmt.Fprintf(stdout, "=== Replication Command (syncoid + zebractl heartbeat) ===\n")
 	_, _ = fmt.Fprintf(stdout, "zebractl run --slug nightly-zfs -- \\\n")
-	_, _ = fmt.Fprintf(stdout, "  syncoid --sshkey=%s --no-sync-snap --sendoptions=\"w\" \\\n", sshPrivPath)
+	_, _ = fmt.Fprintf(stdout, "  syncoid --sshkey=%s --no-privilege-elevation --no-sync-snap --compress=none --sendoptions=\"w\" \\\n", sshPrivPath)
 	_, _ = fmt.Fprintf(stdout, "  tank/data %s@%s:%s\n", sshUser, targetHost, dataset)
 
 	return 0

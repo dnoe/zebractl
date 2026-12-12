@@ -10,7 +10,9 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func findGoToolZebractl(t *testing.T) string {
@@ -103,10 +105,42 @@ func TestZebractlE2ESubprocess(t *testing.T) {
 		t.Fatalf("expected exit 42 from E2E run, got %v", err)
 	}
 
+	// Signaled zebractl forwards SIGTERM to child, returns 143, and still posts exit=143 heartbeat.
+	sigCmd := exec.Command(bin, "run", "--slug", "e2e-sig", "--endpoint", srv.URL, "--timeout", "30s", "--",
+		"sh", "-c", "echo ready; exec sleep 30")
+	sigStdout, err := sigCmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+	if err := sigCmd.Start(); err != nil {
+		t.Fatalf("start signaled E2E run: %v", err)
+	}
+	readyBuf := make([]byte, 5)
+	if _, err := sigStdout.Read(readyBuf); err != nil {
+		t.Fatalf("read ready marker: %v", err)
+	}
+	_ = sigCmd.Process.Signal(syscall.SIGTERM)
+	err = sigCmd.Wait()
+	if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 143 {
+		t.Fatalf("expected exit 143 from signaled E2E run, got %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(beats)
+		mu.Unlock()
+		if n >= 3 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
 	mu.Lock()
 	defer mu.Unlock()
-	if len(beats) != 2 || !strings.Contains(beats[0], "/beat/e2e-ok?") || !strings.Contains(beats[0], "exit=0") ||
-		!strings.Contains(beats[1], "/beat/e2e-fail?") || !strings.Contains(beats[1], "exit=42") {
+	if len(beats) != 3 || !strings.Contains(beats[0], "/beat/e2e-ok?") || !strings.Contains(beats[0], "exit=0") ||
+		!strings.Contains(beats[1], "/beat/e2e-fail?") || !strings.Contains(beats[1], "exit=42") ||
+		!strings.Contains(beats[2], "/beat/e2e-sig?") || !strings.Contains(beats[2], "exit=143") {
 		t.Fatalf("unexpected E2E beats: %v", beats)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -87,6 +88,17 @@ func TestInitWriteKeysAndPermissions(t *testing.T) {
 	outStr := stdout.String()
 	if !strings.Contains(outStr, "fd7a:eb7a:42::2/128") {
 		t.Fatalf("expected tunnel IPv6 in init output:\n%s", outStr)
+	}
+	for _, want := range []string{
+		"zzsink@[fd7a:eb7a::1]:tank/backups/your-slug/host",
+		"--no-privilege-elevation",
+		"--compress=none",
+		"--no-sync-snap",
+		`--sendoptions="w"`,
+	} {
+		if !strings.Contains(outStr, want) {
+			t.Fatalf("expected %q in init output:\n%s", want, outStr)
+		}
 	}
 	// Ensure --write does NOT echo raw WireGuard private key to stdout.
 	wgPrivRaw, _ := os.ReadFile(filepath.Join(dir, "wg.key"))
@@ -240,6 +252,54 @@ func TestCmdRunEdgeCases(t *testing.T) {
 	}
 	if err := sendHeartbeat("://bad-url", time.Second); err == nil {
 		t.Fatal("expected sendHeartbeat request build error")
+	}
+}
+
+func TestCmdRunSignalForwardsAndBoundsHeartbeatTimeout(t *testing.T) {
+	var gotPath, gotExit string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotExit = r.URL.Query().Get("exit")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	origClient := newHTTPClient
+	t.Cleanup(func() { newHTTPClient = origClient })
+	var observedTimeout time.Duration
+	newHTTPClient = func(timeout time.Duration) *http.Client {
+		observedTimeout = timeout
+		return origClient(timeout)
+	}
+
+	// Child prints "ready" then sleeps; test sends SIGTERM to our own process once ready.
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pr.Close()
+
+	go func() {
+		buf := make([]byte, 16)
+		_, _ = pr.Read(buf)
+		_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+	}()
+
+	var stderr bytes.Buffer
+	code := runCLI([]string{
+		"run", "--slug", "sig-job", "--endpoint", srv.URL, "--timeout", "30s", "--",
+		"sh", "-c", "echo ready; exec sleep 30",
+	}, strings.NewReader(""), pw, &stderr)
+	_ = pw.Close()
+
+	if code != 128+int(syscall.SIGTERM) {
+		t.Fatalf("got exit code %d, want %d (stderr=%s)", code, 128+int(syscall.SIGTERM), stderr.String())
+	}
+	if gotPath != "/beat/sig-job" || gotExit != "143" {
+		t.Fatalf("unexpected heartbeat path=%q exit=%q", gotPath, gotExit)
+	}
+	if observedTimeout != 3*time.Second {
+		t.Fatalf("expected signaled heartbeat timeout bounded to 3s, got %v", observedTimeout)
 	}
 }
 

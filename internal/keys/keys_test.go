@@ -118,10 +118,28 @@ func TestGenerateSSHEd25519AndVerifyWithSSHKeygen(t *testing.T) {
 }
 
 func TestKeygenValidationAndRNGFailures(t *testing.T) {
-	for _, badComment := range []string{"user\nssh-ed25519 AAAA", "user\x00host", "bad\x7f"} {
+	for _, badComment := range []string{
+		"user\nssh-ed25519 AAAA",
+		"user\x00host",
+		"user\thost",
+		"bad\x7f",
+		"nonascii-\x80",
+		"utf8-café",
+		strings.Repeat("a", 129),
+	} {
 		if _, err := GenerateSSHEd25519(badComment); err == nil {
-			t.Fatalf("expected control char rejection for %q", badComment)
+			t.Fatalf("expected comment rejection for %q", badComment)
 		}
+	}
+
+	// Trimming whitespace + exact 128-char printable ASCII comment must succeed.
+	exact128 := strings.Repeat("a", 128)
+	kp128, err := GenerateSSHEd25519("  " + exact128 + "\n")
+	if err != nil {
+		t.Fatalf("expected 128-char printable ASCII comment to succeed: %v", err)
+	}
+	if !strings.HasSuffix(kp128.PublicKeyLine, " "+exact128) {
+		t.Fatalf("expected normalized 128-char comment in pubkey line, got %q", kp128.PublicKeyLine)
 	}
 
 	orig := randReader
