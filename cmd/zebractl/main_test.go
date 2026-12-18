@@ -368,3 +368,107 @@ func TestCmdCheckEdgeCases(t *testing.T) {
 		t.Fatalf("expected body read failure, code=%d stderr=%s", code, stderr.String())
 	}
 }
+
+func TestNIT1138IntervalGraceCheckStripAndSchemaAlignment(t *testing.T) {
+	var gotPath, gotInterval, gotGrace string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/check" && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`{"ok":true,"node_id":"zz-node-01","tenant":"alice","tier":"vault_250g","tunnel_ipv6":"fd7a:eb7a::100","endpoint_ip":"198.51.100.55","endpoint_port":51822,"endpoint_asn":"AS14593","endpoint_org":"SpaceX Starlink","handshake_age_sec":4,"hold_days":30,"egress_frozen":false}`))
+		case strings.HasPrefix(r.URL.Path, "/beat/") && r.Method == http.MethodPost:
+			gotPath = r.URL.Path
+			gotInterval = r.URL.Query().Get("interval_sec")
+			gotGrace = r.URL.Query().Get("grace_sec")
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// ZEBRA_ENDPOINT ending with /check works for BOTH check and run without /check/beat/...
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"run", "--slug", "nightly", "--endpoint", srv.URL + "/check", "--interval", "4h", "--grace", "30m", "--", "true"},
+		strings.NewReader(""), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("run with /check suffix failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if gotPath != "/beat/nightly" || gotInterval != "14400" || gotGrace != "1800" {
+		t.Fatalf("unexpected beat request path=%q interval_sec=%q grace_sec=%q", gotPath, gotInterval, gotGrace)
+	}
+
+	// Negative --interval / --grace rejected
+	if c := runCLI([]string{"run", "--slug", "nightly", "--interval", "-1m", "--", "true"}, strings.NewReader(""), &stdout, &stderr); c != 2 {
+		t.Fatalf("expected exit 2 for negative interval, got %d", c)
+	}
+
+	// cmdCheck formats actual zz-supervisor /check fields in preferred order
+	stdout.Reset()
+	stderr.Reset()
+	if c := runCLI([]string{"check", "--endpoint", srv.URL + "/check"}, strings.NewReader(""), &stdout, &stderr); c != 0 {
+		t.Fatalf("check failed: code=%d stderr=%s", c, stderr.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{"node_id:", "tenant:", "tier:", "tunnel_ipv6:", "endpoint_ip:", "endpoint_port:", "51822", "endpoint_asn:", "AS14593", "hold_days:", "egress_frozen:"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in check output:\n%s", want, out)
+		}
+	}
+}
+
+func TestNIT1139InitValidationTildePrecheckAndNoWriteSSHKey(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+
+	// Without --write: prints SSH private key PEM and uses placeholder --sshkey instead of non-existent file path.
+	if c := runCLI([]string{"init", "--tunnel-v6", "fd7a:eb7a::2/128"}, strings.NewReader(""), &stdout, &stderr); c != 0 {
+		t.Fatalf("init without --write failed: code=%d stderr=%s", c, stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "BEGIN OPENSSH PRIVATE KEY") || !strings.Contains(out, "--sshkey=<PATH_TO_SAVED_SSH_PRIVATE_KEY>") {
+		t.Fatalf("expected inline SSH private key and placeholder --sshkey without --write:\n%s", out)
+	}
+	if strings.Contains(out, "--sshkey=/") && strings.Contains(out, "id_ed25519_zebractl") {
+		t.Fatalf("unexpected non-existent --sshkey path when --write is omitted:\n%s", out)
+	}
+	if !strings.Contains(out, "AllowedIPs = fd7a:eb7a::1/128") {
+		t.Fatalf("expected narrowed AllowedIPs = fd7a:eb7a::1/128:\n%s", out)
+	}
+
+	// Control/newline injection rejected in all init string flags.
+	for _, flagName := range []string{"--tunnel-v6", "--server-pubkey", "--endpoint", "--target-host", "--dataset", "--ssh-user"} {
+		stderr.Reset()
+		if c := runCLI([]string{"init", flagName, "bad\nvalue"}, strings.NewReader(""), &stdout, &stderr); c != 2 {
+			t.Fatalf("expected exit 2 for newline in %s, got %d (stderr=%s)", flagName, c, stderr.String())
+		}
+	}
+
+	// Leading ~/ expands properly when HOME is set, and unset HOME with --write without explicit dir fails cleanly.
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	stdout.Reset()
+	stderr.Reset()
+	if c := runCLI([]string{"init", "--write", "--dir", "~/custom-zz"}, strings.NewReader(""), &stdout, &stderr); c != 0 {
+		t.Fatalf("init --dir ~/custom-zz failed: code=%d stderr=%s", c, stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(tmpHome, "custom-zz", "id_ed25519_zebractl")); err != nil {
+		t.Fatalf("expected ~/ expansion to write key file: %v", err)
+	}
+
+	// Pre-check prevents partial wg.key/wg.pub write if id_ed25519_zebractl already exists.
+	partialDir := filepath.Join(t.TempDir(), "partial")
+	_ = os.MkdirAll(partialDir, 0o700)
+	_ = os.WriteFile(filepath.Join(partialDir, "id_ed25519_zebractl"), []byte("existing"), 0o600)
+	stderr.Reset()
+	if c := runCLI([]string{"init", "--write", "--dir", partialDir}, strings.NewReader(""), &stdout, &stderr); c == 0 {
+		t.Fatalf("expected pre-check error when id_ed25519_zebractl exists")
+	}
+	if _, err := os.Stat(filepath.Join(partialDir, "wg.key")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected pre-check to prevent partial wg.key creation, stat err=%v", err)
+	}
+
+	t.Setenv("HOME", "")
+	stderr.Reset()
+	if c := runCLI([]string{"init", "--write"}, strings.NewReader(""), &stdout, &stderr); c != 2 {
+		t.Fatalf("expected exit 2 when HOME unset for --write without --dir, got %d (stderr=%s)", c, stderr.String())
+	}
+}

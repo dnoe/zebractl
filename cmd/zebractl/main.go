@@ -101,12 +101,16 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		slug        string
 		endpoint    string
 		timeout     time.Duration
+		interval    time.Duration
+		grace       time.Duration
 		dryRun      bool
 		noHeartbeat bool
 	)
 	fs.StringVar(&slug, "slug", "", "Required job slug reported to /beat/<slug>")
 	fs.StringVar(&endpoint, "endpoint", envOrDefault("ZEBRA_ENDPOINT", defaultTunnelEndpoint), "Base URL of the tunnel heartbeat listener")
 	fs.DurationVar(&timeout, "timeout", 10*time.Second, "HTTP timeout for the heartbeat ping")
+	fs.DurationVar(&interval, "interval", 0, "Expected schedule interval sent as interval_sec to arm stale-cron alerts (e.g. 4h)")
+	fs.DurationVar(&grace, "grace", 0, "Optional grace period sent as grace_sec before alerting (e.g. 30m)")
 	fs.BoolVar(&dryRun, "dry-run", false, "Print the wrapped command and heartbeat URL without executing")
 	fs.BoolVar(&noHeartbeat, "no-heartbeat", false, "Execute the wrapped command without sending a heartbeat")
 
@@ -122,18 +126,22 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, "zebractl run: --timeout must be positive")
 		return 2
 	}
+	if interval < 0 || grace < 0 {
+		_, _ = fmt.Fprintln(stderr, "zebractl run: --interval and --grace must be non-negative")
+		return 2
+	}
 	if len(cmdArgs) == 0 {
 		_, _ = fmt.Fprintln(stderr, "zebractl run: missing command after '--'")
 		return 2
 	}
 
 	if dryRun {
-		if _, err := buildBeatURL(endpoint, slug, 0, 0); err != nil {
+		dryURL, err := buildBeatURLWithSchedule(endpoint, slug, 0, 0, interval, grace)
+		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "zebractl run: %v\n", err)
 			return 2
 		}
-		_, _ = fmt.Fprintf(stdout, "command: %s\nheartbeat: %s/beat/%s?exit=<code>&dur_ms=<ms>\n",
-			strings.Join(cmdArgs, " "), strings.TrimRight(endpoint, "/"), url.PathEscape(slug))
+		_, _ = fmt.Fprintf(stdout, "command: %s\nheartbeat: %s\n", strings.Join(cmdArgs, " "), dryURL)
 		return 0
 	}
 
@@ -199,7 +207,7 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if receivedSig != 0 {
 			hbTimeout = min(timeout, 3*time.Second)
 		}
-		beatURL, err := buildBeatURL(endpoint, slug, exitCode, durMs)
+		beatURL, err := buildBeatURLWithSchedule(endpoint, slug, exitCode, durMs, interval, grace)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "zebractl run: invalid endpoint URL: %v\n", err)
 		} else if err := sendHeartbeat(beatURL, hbTimeout); err != nil {
@@ -211,15 +219,27 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 }
 
 func buildBeatURL(endpoint, slug string, exitCode int, durMs int64) (string, error) {
+	return buildBeatURLWithSchedule(endpoint, slug, exitCode, durMs, 0, 0)
+}
+
+func buildBeatURLWithSchedule(endpoint, slug string, exitCode int, durMs int64, interval, grace time.Duration) (string, error) {
 	base := strings.TrimRight(strings.TrimSpace(endpoint), "/")
 	u, err := url.Parse(base)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return "", fmt.Errorf("invalid http/https endpoint %q", endpoint)
 	}
-	u.Path = strings.TrimRight(u.Path, "/") + "/beat/" + url.PathEscape(slug)
+	cleanPath := strings.TrimRight(u.Path, "/")
+	cleanPath = strings.TrimSuffix(cleanPath, "/check")
+	u.Path = cleanPath + "/beat/" + url.PathEscape(slug)
 	q := u.Query()
 	q.Set("exit", strconv.Itoa(exitCode))
 	q.Set("dur_ms", strconv.FormatInt(durMs, 10))
+	if interval > 0 {
+		q.Set("interval_sec", strconv.FormatInt(int64(interval.Seconds()), 10))
+	}
+	if grace > 0 {
+		q.Set("grace_sec", strconv.FormatInt(int64(grace.Seconds()), 10))
+	}
 	u.RawQuery = q.Encode()
 	return u.String(), nil
 }
@@ -309,9 +329,11 @@ func cmdCheck(args []string, stdout, stderr io.Writer) int {
 
 	_, _ = fmt.Fprintf(stdout, "Endpoint: %s\n", targetURL)
 	preferred := []string{
-		"ok", "tenant", "remote_ip", "wan_ip", "client_ip",
-		"asn", "asn_org", "org", "cgnat_port", "remote_port",
-		"tunnel_v6", "handshake_age_sec", "last_handshake",
+		"ok", "node_id", "tenant", "tier", "tunnel_ipv6",
+		"endpoint_ip", "endpoint_port", "endpoint_asn", "endpoint_org",
+		"handshake_age_sec", "last_handshake", "hold_days", "egress_frozen",
+		"remote_ip", "wan_ip", "client_ip", "asn", "asn_org", "org",
+		"cgnat_port", "remote_port", "tunnel_v6",
 	}
 	printed := make(map[string]bool)
 	for _, k := range preferred {
@@ -342,6 +364,34 @@ func buildCheckURL(endpoint string) (string, error) {
 		u.Path = "/check"
 	}
 	return u.String(), nil
+}
+
+func hasControlOrNewline(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveInitDir(dir string) (string, error) {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" || trimmed == "~" || strings.HasPrefix(trimmed, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil || strings.TrimSpace(home) == "" {
+			return "", errors.New("cannot determine home directory (HOME unset); pass --dir explicitly")
+		}
+		if trimmed == "" {
+			return filepath.Join(home, ".config", "zebractl"), nil
+		}
+		if trimmed == "~" {
+			return home, nil
+		}
+		return filepath.Join(home, strings.TrimPrefix(trimmed, "~/")), nil
+	}
+	return trimmed, nil
 }
 
 func cmdInit(args []string, stdout, stderr io.Writer) int {
@@ -380,6 +430,32 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	for _, kv := range []struct {
+		flag string
+		val  string
+	}{
+		{"--tunnel-v6", tunnelV6},
+		{"--server-pubkey", serverPubKey},
+		{"--endpoint", endpoint},
+		{"--target-host", targetHost},
+		{"--dataset", dataset},
+		{"--ssh-user", sshUser},
+	} {
+		if strings.TrimSpace(kv.val) == "" || hasControlOrNewline(kv.val) {
+			_, _ = fmt.Fprintf(stderr, "zebractl init: invalid %s value (empty or contains control/newline characters)\n", kv.flag)
+			return 2
+		}
+	}
+
+	resolvedDir, dirErr := resolveInitDir(dir)
+	if writeFiles && dirErr != nil {
+		_, _ = fmt.Fprintf(stderr, "zebractl init: %v\n", dirErr)
+		return 2
+	}
+	if dirErr == nil {
+		dir = resolvedDir
+	}
+
 	wgKP, err := keys.GenerateWireGuard()
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "zebractl init: %v\n", err)
@@ -394,11 +470,8 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 	wgPrivPath := filepath.Join(dir, "wg.key")
 	sshPrivPath := filepath.Join(dir, "id_ed25519_zebractl")
 	wgSnippetPriv := wgKP.PrivateKey
+	syncoidSSHKey := "<PATH_TO_SAVED_SSH_PRIVATE_KEY>"
 	if writeFiles {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			_, _ = fmt.Fprintf(stderr, "zebractl init: mkdir %s: %v\n", dir, err)
-			return 1
-		}
 		files := []struct {
 			path string
 			data string
@@ -409,6 +482,18 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 			{sshPrivPath, sshKP.PrivateKeyPEM, 0o600},
 			{filepath.Join(dir, "id_ed25519_zebractl.pub"), sshKP.PublicKeyLine + "\n", 0o644},
 		}
+		if !force {
+			for _, f := range files {
+				if _, sErr := os.Lstat(f.path); sErr == nil {
+					_, _ = fmt.Fprintf(stderr, "zebractl init: %s already exists (pass --force to overwrite)\n", f.path)
+					return 1
+				}
+			}
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			_, _ = fmt.Fprintf(stderr, "zebractl init: mkdir %s: %v\n", dir, err)
+			return 1
+		}
 		for _, f := range files {
 			if err := writeKeyFile(f.path, f.data, f.mode, force); err != nil {
 				_, _ = fmt.Fprintf(stderr, "zebractl init: %v\n", err)
@@ -416,6 +501,7 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 			}
 		}
 		wgSnippetPriv = fmt.Sprintf("<contents of %s>", wgPrivPath)
+		syncoidSSHKey = sshPrivPath
 		_, _ = fmt.Fprintf(stdout, "Wrote keypair files into %s (private keys 0600)\n\n", dir)
 	}
 
@@ -425,6 +511,7 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 
 	if !writeFiles {
 		_, _ = fmt.Fprintf(stdout, "WireGuard PrivateKey (keep secret!): %s\n", wgKP.PrivateKey)
+		_, _ = fmt.Fprintf(stdout, "SSH Ed25519 PrivateKey (save as chmod 0600 file and keep secret!):\n%s\n", sshKP.PrivateKeyPEM)
 		_, _ = fmt.Fprintf(stdout, "(Tip: pass --write to save keys to %s with 0600 permissions)\n\n", dir)
 	}
 
@@ -437,14 +524,14 @@ MTU = 1420
 [Peer]
 PublicKey = %s
 Endpoint = %s
-AllowedIPs = fd7a:eb7a::/32
+AllowedIPs = fd7a:eb7a::1/128
 PersistentKeepalive = 25
 
 `, wgSnippetPriv, tunnelV6, serverPubKey, endpoint)
 
 	_, _ = fmt.Fprintf(stdout, "=== Replication Command (syncoid + zebractl heartbeat) ===\n")
-	_, _ = fmt.Fprintf(stdout, "zebractl run --slug nightly-zfs -- \\\n")
-	_, _ = fmt.Fprintf(stdout, "  syncoid --sshkey=%s --no-privilege-elevation --no-sync-snap --compress=none --sendoptions=\"w\" \\\n", sshPrivPath)
+	_, _ = fmt.Fprintf(stdout, "zebractl run --slug nightly-zfs --interval 24h --grace 30m -- \\\n")
+	_, _ = fmt.Fprintf(stdout, "  syncoid --sshkey=%s --no-privilege-elevation --no-sync-snap --compress=none --sendoptions=\"w\" \\\n", syncoidSSHKey)
 	_, _ = fmt.Fprintf(stdout, "  tank/data %s@%s:%s\n", sshUser, targetHost, dataset)
 
 	return 0

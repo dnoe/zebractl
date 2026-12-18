@@ -1,6 +1,8 @@
 # TrueNAS SCALE Replication Setup (IPv6-over-WireGuard)
 
-TrueNAS SCALE makes offsite encrypted replication straightforward with **Replication Tasks** over an SSH connection + WireGuard interface.
+Replicate encrypted OpenZFS datasets from TrueNAS SCALE over an in-tunnel WireGuard SSH connection using a **TrueNAS Cron Job** wrapped in `zebractl run` for exit-code + dead-man's-switch heartbeat telemetry.
+
+> **Important (`zz-gatekeeper` compatibility):** Do **not** use the TrueNAS SCALE WebUI **Data Protection -> Replication Tasks** (`zettarepl`) wizard against `zz-gatekeeper`. `zettarepl` wraps every SSH command inside `sh -c 'PATH=$PATH:/usr/local/sbin:/usr/sbin:/sbin ...'` and defaults to `zfs set readonly=on`, both of which `zz-gatekeeper` unconditionally rejects by design. Use a TrueNAS **Cron Job** with `syncoid` (`--no-privilege-elevation --no-sync-snap --compress=none --sendoptions="w"`) or raw `zfs send -w` as shown below.
 
 ## 1. Generate client keys
 
@@ -27,31 +29,47 @@ MTU = 1420
 [Peer]
 PublicKey = <SERVER_WG_PUBKEY>
 Endpoint = ingest.zpoolzebra.net:51820
-AllowedIPs = fd7a:eb7a::/32
+AllowedIPs = fd7a:eb7a::1/128
 PersistentKeepalive = 25
 ```
 
-Enable via Post-Init command: `wg-quick up wg-zebra`.
+Bring up the interface (`wg-quick up wg-zebra`, and add it under **System Settings -> Advanced -> Init/Shutdown Scripts** as a Post-Init Command), then trust the SSH host key once:
 
-## 3. Add SSH Keypair & Connection in TrueNAS UI
+```bash
+install -d -m 0700 /root/.ssh
+ssh-keyscan -6 -H fd7a:eb7a::1 >> /root/.ssh/known_hosts
+```
 
-1. Go to **Credentials -> Backup Credentials -> SSH Keypairs -> Add**.
-   - Paste `/root/.zebractl/id_ed25519_zebractl` and `.pub`.
-2. Go to **Credentials -> Backup Credentials -> SSH Connections -> Add**.
-   - **Host:** `fd7a:eb7a::1`
-   - **Username:** `zz-backup`
-   - **Private Key:** select the keypair added above.
-   - Click **Discover Remote Host Key**.
+## 3. Schedule Replication via TrueNAS Cron Job
 
-## 4. Create the Replication Task
+1. Create periodic snapshots on your encrypted source dataset under **Data Protection -> Periodic Snapshot Tasks** (e.g., hourly/daily on `pool/encrypted-data`).
+2. Go to **System Settings -> Advanced -> Cron Jobs -> Add** (User: `root`, Schedule: e.g. daily `0 3 * * *`) with one of the commands below:
 
-1. Go to **Data Protection -> Replication Tasks -> Add**.
-2. **Source:** select your encrypted dataset(s), e.g., `pool/encrypted-data`.
-3. **Destination:** select your SSH connection, set **Destination Dataset** to `tank/backups/your-slug/truenas`.
-4. **Encryption / Raw Stream:** enable **Properties / Include Dataset Properties** or **Full Filesystem Replication / Raw Stream (`-w`)** so ciphertext stays encrypted end-to-end without the remote ever holding your ZFS key!
-5. **Retention / Pruning on Destination:** set Destination Snapshot Lifetime to **Same as Source** only if you are NOT using immutable remote `zfs hold` locks; with `zz-hold`, set Destination Snapshot Lifetime to **Never Delete** on push and let the remote `zfs-holdd` retention policy age out old holds cleanly.
+   **Option A — Using `syncoid` + `zebractl run`:**
 
-## 5. Verify tunnel & heartbeat
+   ```bash
+   /usr/local/bin/zebractl run \
+     --slug truenas-pool \
+     --endpoint http://[fd7a:eb7a::1]:8080 \
+     --interval 24h \
+     --grace 1h \
+     -- \
+     syncoid \
+       --sshkey=/root/.zebractl/id_ed25519_zebractl \
+       --no-privilege-elevation \
+       --no-sync-snap \
+       --compress=none \
+       --sendoptions="w" \
+       --sshoption="BatchMode=yes" \
+       pool/encrypted-data \
+       zzsink@[fd7a:eb7a::1]:zebra/your-slug/truenas
+   ```
+
+   **Option B — Pure `zfs send -w` (no `syncoid` required):**
+
+   Create a small script `/root/.zebractl/push.sh` (`chmod 0700`) and invoke it via `/usr/local/bin/zebractl run --slug truenas-pool --interval 24h --grace 1h -- /root/.zebractl/push.sh` so every snapshot uses raw `zfs send -w` into `ssh -i /root/.zebractl/id_ed25519_zebractl -o BatchMode=yes -o IdentitiesOnly=yes zzsink@fd7a:eb7a::1 zfs recv -u ...`.
+
+## 4. Verify tunnel & heartbeat
 
 ```bash
 zebractl check --endpoint http://[fd7a:eb7a::1]:8080/check
