@@ -34,6 +34,7 @@ const defaultTunnelEndpoint = "http://[fd7a:eb7a::1]:8080"
 
 var (
 	version         = "dev"
+	commit          = "none"
 	signalKillGrace = 5 * time.Second
 )
 

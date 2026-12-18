@@ -1,0 +1,36 @@
+version: 2
+
+project_name: zebractl
+
+before:
+  hooks:
+    - go test ./...
+
+builds:
+  - id: zebractl
+    main: ./cmd/zebractl
+    binary: zebractl
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - freebsd
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{.Version}} -X main.commit={{.ShortCommit}}
+
+archives:
+  - id: default
+    formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: "checksums.txt"
+
+release:
+  github:
+    owner: dnoe
+    name: zebractl
