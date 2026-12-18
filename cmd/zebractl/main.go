@@ -32,7 +32,10 @@ import (
 
 const defaultTunnelEndpoint = "http://[fd7a:eb7a::1]:8080"
 
-var version = "dev"
+var (
+	version         = "dev"
+	signalKillGrace = 5 * time.Second
+)
 
 var newHTTPClient = func(timeout time.Duration) *http.Client {
 	return &http.Client{
@@ -147,6 +150,7 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	start := time.Now()
 	cmd := exec.Command(cmdArgs[0], cmdArgs[1:]...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
@@ -165,6 +169,9 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}()
 
 		var waitErr error
+		var killTimer *time.Timer
+		var killTimerCh <-chan time.Time
+		forcedKill := false
 		waiting := true
 		for waiting {
 			select {
@@ -175,23 +182,45 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 					receivedSig = s
 				}
 				if cmd.Process != nil {
-					_ = cmd.Process.Signal(sig)
+					if s, ok := sig.(syscall.Signal); ok {
+						_ = syscall.Kill(-cmd.Process.Pid, s)
+					} else {
+						_ = cmd.Process.Signal(sig)
+					}
+				}
+				if killTimer == nil {
+					killTimer = time.NewTimer(signalKillGrace)
+					killTimerCh = killTimer.C
+				}
+			case <-killTimerCh:
+				killTimerCh = nil
+				forcedKill = true
+				if cmd.Process != nil {
+					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+					_ = cmd.Process.Kill()
 				}
 			}
+		}
+		if killTimer != nil {
+			killTimer.Stop()
 		}
 		signal.Stop(sigCh)
 
 		if waitErr != nil {
 			var exitErr *exec.ExitError
 			if errors.As(waitErr, &exitErr) {
-				exitCode = exitErr.ExitCode()
-				if exitCode < 0 {
-					if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-						exitCode = 128 + int(ws.Signal())
-					} else if receivedSig != 0 {
-						exitCode = 128 + int(receivedSig)
-					} else {
-						exitCode = 1
+				if forcedKill && receivedSig != 0 {
+					exitCode = 128 + int(receivedSig)
+				} else {
+					exitCode = exitErr.ExitCode()
+					if exitCode < 0 {
+						if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+							exitCode = 128 + int(ws.Signal())
+						} else if receivedSig != 0 {
+							exitCode = 128 + int(receivedSig)
+						} else {
+							exitCode = 1
+						}
 					}
 				}
 			} else {

@@ -44,6 +44,19 @@ func TestGenerateWireGuard(t *testing.T) {
 	if err != nil || len(priv1Bytes) != 32 {
 		t.Fatalf("invalid WG private key len=%d err=%v", len(priv1Bytes), err)
 	}
+	for i := 0; i < 16; i++ {
+		kp, kErr := GenerateWireGuard()
+		if kErr != nil {
+			t.Fatalf("GenerateWireGuard #%d failed: %v", i, kErr)
+		}
+		raw, dErr := base64.StdEncoding.DecodeString(kp.PrivateKey)
+		if dErr != nil || len(raw) != 32 {
+			t.Fatalf("bad key len=%d err=%v", len(raw), dErr)
+		}
+		if raw[0]&7 != 0 || raw[31]&128 != 0 || raw[31]&64 != 64 {
+			t.Fatalf("unclamped X25519 WireGuard private key bits: raw[0]=%08b raw[31]=%08b", raw[0], raw[31])
+		}
+	}
 	pub1Bytes, err := base64.StdEncoding.DecodeString(kp1.PublicKey)
 	if err != nil || len(pub1Bytes) != 32 {
 		t.Fatalf("invalid WG public key len=%d err=%v", len(pub1Bytes), err)

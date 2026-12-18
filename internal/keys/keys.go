@@ -30,9 +30,15 @@ type SSHKeypair struct {
 	PublicKeyLine string `json:"public_key_line"`
 }
 
-// GenerateWireGuard creates a new Curve25519 WireGuard keypair using crypto/ecdh.
+// GenerateWireGuard creates a new Curve25519 WireGuard keypair using clamped X25519 scalars matching wg(8).
 func GenerateWireGuard() (WireGuardKeypair, error) {
-	priv, err := ecdh.X25519().GenerateKey(randReader)
+	var raw [32]byte
+	if _, err := io.ReadFull(randReader, raw[:]); err != nil {
+		return WireGuardKeypair{}, fmt.Errorf("generate X25519 key: %w", err)
+	}
+	raw[0] &= 248
+	raw[31] = (raw[31] & 127) | 64
+	priv, err := ecdh.X25519().NewPrivateKey(raw[:])
 	if err != nil {
 		return WireGuardKeypair{}, fmt.Errorf("generate X25519 key: %w", err)
 	}

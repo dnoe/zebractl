@@ -472,3 +472,47 @@ func TestNIT1139InitValidationTildePrecheckAndNoWriteSSHKey(t *testing.T) {
 		t.Fatalf("expected exit 2 when HOME unset for --write without --dir, got %d (stderr=%s)", c, stderr.String())
 	}
 }
+
+func TestNIT1140IgnoresSIGTERMGraceKillAndHeartbeat(t *testing.T) {
+	origGrace := signalKillGrace
+	signalKillGrace = 150 * time.Millisecond
+	t.Cleanup(func() { signalKillGrace = origGrace })
+
+	var gotPath, gotExit string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotExit = r.URL.Query().Get("exit")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pr.Close()
+
+	go func() {
+		buf := make([]byte, 16)
+		_, _ = pr.Read(buf)
+		_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+	}()
+
+	start := time.Now()
+	var stderr bytes.Buffer
+	code := runCLI([]string{
+		"run", "--slug", "hung-job", "--endpoint", srv.URL, "--timeout", "5s", "--",
+		"sh", "-c", "trap '' TERM; echo ready; while true; do sleep 1; done",
+	}, strings.NewReader(""), pw, &stderr)
+	_ = pw.Close()
+
+	if time.Since(start) > 3*time.Second {
+		t.Fatalf("expected bounded force-kill after signalKillGrace, took %v", time.Since(start))
+	}
+	if code != 128+int(syscall.SIGTERM) {
+		t.Fatalf("expected exit 143 on signaled hung child, got %d (stderr=%s)", code, stderr.String())
+	}
+	if gotPath != "/beat/hung-job" || gotExit != "143" {
+		t.Fatalf("expected failure heartbeat /beat/hung-job?exit=143, got path=%q exit=%q", gotPath, gotExit)
+	}
+}
